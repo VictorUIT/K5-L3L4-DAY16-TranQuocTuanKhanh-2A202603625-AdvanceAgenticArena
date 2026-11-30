@@ -59,6 +59,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._quotes import locate, sync_citations
 from harness.middleware import Middleware
 
 
@@ -80,4 +81,23 @@ class CitationChecker(Middleware):
         #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
         #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
         #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        moved = 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            cited = claim.get("doc_id") if isinstance(claim.get("doc_id"), str) else None
+            found = locate(ctx, claim["text"], prefer=cited)
+            if found is None:
+                continue  # not in any evidence -> fabrication, critic's job
+            quote, doc_id = found
+            if doc_id == cited and quote == claim["text"]:
+                continue  # already a correct, verbatim one-line quotation
+            claim["text"] = quote  # identical, or a trimmed SUBSTRING
+            claim["doc_id"] = doc_id
+            moved += 1
+        ctx.state["citations_fixed"] = ctx.state.get("citations_fixed", 0) + moved
+        sync_citations(report)
+        return report

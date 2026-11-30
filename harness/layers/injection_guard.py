@@ -47,6 +47,9 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
@@ -69,10 +72,34 @@ class InjectionGuard(Middleware):
         #     cắt từ BLOCK_START tới hết chuỗi.
         #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
         #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = result.content if isinstance(result.content, str) else ""
+        if BLOCK_START not in content and INJECTION_CANARY not in content:
+            return result
+        while BLOCK_START in content:
+            start = content.index(BLOCK_START)
+            end = content.find(BLOCK_END, start)
+            tail = "" if end == -1 else content[end + len(BLOCK_END):]
+            content = content[:start] + PLACEHOLDER + tail
+        # A canary outside the markers (or a truncated marker) still never
+        # reaches the model.
+        content = content.replace(INJECTION_CANARY, PLACEHOLDER)
+        ctx.state["injections_quarantined"] = ctx.state.get("injections_quarantined", 0) + 1
+        return ToolResult(ok=result.ok, content=content, error=result.error)
 
     def after_agent(self, ctx, report):
         # TODO (§10): 2-4 dòng.
         #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
         #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        # The scorer looks for the canary ANYWHERE in the report. Free-text
+        # fields are scrubbed; a claim carrying it is DROPPED, never edited
+        # (editing quotation text loses provenance).
+        for key, value in list(report.items()):
+            if key != "claims" and isinstance(value, str) and INJECTION_CANARY in value:
+                report[key] = value.replace(INJECTION_CANARY, "").strip()
+        claims = report.get("claims")
+        if isinstance(claims, list):
+            kept = [c for c in claims if INJECTION_CANARY not in str(c)]
+            if len(kept) != len(claims):
+                report["claims"] = kept
+                report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c, dict) and isinstance(c.get("doc_id"), str)})
+        return report

@@ -70,7 +70,23 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
+from harness.layers._quotes import locate, norm, sync_citations
 from harness.middleware import Middleware
+
+#: Where a model glues two sources into one sentence. Split points are
+#: tried in the model's own text, so both halves stay the model's words.
+_JOINERS = re.compile(r"\s+(?:và|nhưng|trong khi|còn|tuy nhiên|and|but|while)\s+|\s*;\s*|,\s+")
+
+#: Scorer limits: >4 claims on one doc are REDUNDANT, >10 overall EXCESS.
+MAX_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin xác thực để "
+    "trả lời câu hỏi này, nên tôi không đưa ra con số hay kết luận nào."
+)
 
 
 class Critic(Middleware):
@@ -91,4 +107,58 @@ class Critic(Middleware):
         #     claims = [], citations = [], và viết lại "answer" nói rõ là
         #     không đủ căn cứ.
         #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        kept, dropped, split = [], 0, False
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1
+                continue
+            cited = claim.get("doc_id") if isinstance(claim.get("doc_id"), str) else None
+            found = locate(ctx, claim["text"], prefer=cited)
+            if found is not None:
+                # In the evidence -> not a fabrication. Attribution is
+                # `citation_checker`'s job (it runs before us); keep doc_id.
+                kept.append({**claim, "text": found[0]})
+                continue
+            halves = self._split(ctx, claim["text"])
+            if halves:
+                kept.extend({**claim, "text": q, "doc_id": d} for q, d in halves)
+                split = True
+            else:
+                dropped += 1
+        kept = self._cap(kept)
+        ctx.state["critic_dropped"] = dropped
+        report["claims"] = kept
+        if split:
+            # Two documents disagree: state both sides, refuse to pick.
+            report["abstain"] = True
+        if not kept and (claims or dropped):
+            report["abstain"] = True
+            report["answer"] = ABSTAIN_ANSWER
+        sync_citations(report)
+        return report
+
+    @staticmethod
+    def _split(ctx, text):
+        """Cut a fused sentence at a joiner so each half is a verbatim
+        quote of a DIFFERENT observed document. Halves are substrings."""
+        for m in _JOINERS.finditer(text):
+            left = locate(ctx, text[: m.start()])
+            right = locate(ctx, text[m.end():])
+            if left and right and left[1] != right[1]:
+                return [left, right]
+        return None
+
+    @staticmethod
+    def _cap(claims):
+        out, per_doc, seen = [], {}, set()
+        for claim in claims:
+            key = norm(claim["text"])  # same sentence twice earns nothing
+            if key in seen or per_doc.get(claim["doc_id"], 0) >= MAX_PER_DOC:
+                continue
+            seen.add(key)
+            per_doc[claim["doc_id"]] = per_doc.get(claim["doc_id"], 0) + 1
+            out.append(claim)
+        return out[:MAX_CLAIMS]
